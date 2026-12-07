@@ -230,10 +230,11 @@ const WEB_KEY = "rinoa-admin-key";
 /* ============================================================
    共通
    ============================================================ */
-const SERVER_VERSION="2026-11-20.1";   // Apps Script 側の VERSION と一致していれば再デプロイ済み
+const SERVER_VERSION="2026-12-08.1";   // Apps Script 側の VERSION と一致していれば再デプロイ済み
 const TC_MODES={nearest:"四捨五入（15分未満は切り捨て、15分以上は30分扱い）",floor:"すべて切り捨て",ceil:"すべて切り上げ",favor:"出勤は切り上げ・退勤は切り捨て"};
 const WD = ["日","月","火","水","木","金","土"];
 const pad = n => String(n).padStart(2,"0");
+const nextDate = ymd => { const x=new Date(+ymd.slice(0,4), +ymd.slice(5,7)-1, +ymd.slice(8,10)+1); return `${x.getFullYear()}-${pad(x.getMonth()+1)}-${pad(x.getDate())}`; };   // 次の日（"2026-11-30" → "2026-12-01"）
 const ymd = d => `${d.getFullYear()}-${pad(d.getMonth()+1)}-${pad(d.getDate())}`;
 const ymOf = d => `${d.getFullYear()}-${pad(d.getMonth()+1)}`;
 const parseYM = s => { const [y,m]=s.split("-").map(Number); return {y,m}; };
@@ -448,6 +449,7 @@ function render(){
   </footer>
   ${state.sheetDay?vDaySheet():""}
   ${Store.pendingSaves?'<div class="savebar">保存中…</div>':""}`;
+  restoreTcDraft();
 }
 /* 承認待ち：公開後にスタッフが足した希望で、まだ出勤にも休にもなっていないもの */
 function pendingOf(ym){
@@ -762,6 +764,7 @@ function vTcDetail(s,ym){
     <div class="f" style="gap:8px;margin-top:6px">${rows||'<div class="note">打刻がありません。下の欄から追加できます。</div>'}</div>
     <div class="tce" style="margin-top:12px;border-top:1px solid var(--line2);padding-top:10px"><input type="number" id="tcNewDay" min="1" max="${daysIn(y,m)}" placeholder="日" aria-label="日"><input type="time" id="tcNewIn" aria-label="出勤"><input type="time" id="tcNewOut" aria-label="退勤"><input type="number" id="tcNewBrk" value="0" min="0" step="5" aria-label="休憩分"><button class="btn ghost sm" data-act="tcAdd" style="min-height:38px;padding:0 10px">追加</button></div>
     <div class="row" style="margin-top:12px"><button class="btn" data-act="tcSave" ${state.busy?"disabled":""}>明細を保存</button><button class="btn ghost" data-act="tcStaff" data-id="${esc(s.id)}">閉じる</button></div>
+    <div class="note" id="tcDirty" style="color:var(--sun);margin-top:6px"></div>
     ${edits.length?`<h3 style="margin:16px 0 6px;font-size:14px">修正履歴<small class="note" style="font-weight:400;margin-left:6px">${edits.length}件</small></h3><div class="tbl"><table class="list"><thead><tr><th>日時</th><th>日</th><th>誰が</th><th>内容</th></tr></thead><tbody>${edits.map(e=>`<tr><td>${esc(String(e.at).slice(5,16).replace("T"," "))}</td><td>${esc(e.day)}日</td><td>${esc(e.by)}</td><td>${esc(e.what)}</td></tr>`).join("")}</tbody></table></div>`:""}
   </section>`;
 }
@@ -854,13 +857,25 @@ function vSettings(){
 async function freshPage(){ try{ await fetch(location.pathname,{cache:"reload"}); }catch(e){} location.reload(); }
 function autoFresh(){ try{
   if(!((Store.serverVersion||"")>SERVER_VERSION)) return;                       // 画面の方が古いときだけ
-  if(state.draftDirty||state.sheetDay||Store.pendingSaves>0||Store.dirtyShift) return;   // 入力の途中では開き直さない（次の機会に）
+  if(state.draftDirty||state.tcDraft||state.sheetDay||Store.pendingSaves>0||Store.dirtyShift) return;   // 入力の途中では開き直さない（次の機会に）
   const last=+sessionStorage.getItem("freshAt")||0; if(Date.now()-last<120000) return;   // 配信が追いつくまでの空回りを防ぐ
   sessionStorage.setItem("freshAt",Date.now()); freshPage();
 }catch(e){} }
 function editingTime(){ const a=document.activeElement; return !!(a&&a.matches&&a.matches("input[type=time][data-tin],input[type=time][data-tout]")); }
+function typingTc(){ const a=document.activeElement; return !!(a&&a.matches&&a.matches("#tcdetail input")); }   // 勤怠の明細に打っている最中
+/* 勤怠の明細：打ちかけの値を覚えておく。裏で届いた更新や保存の失敗で画面を描き直しても、打った値が元に戻らないようにする
+   （戻ったまま「明細を保存」を押すと、直す前の値で「保存しました」になっていた） */
+function tcDraftKey(){ return state.tcStaff?`${state.tcStaff}|${state.month}`:""; }
+function keepTcDraft(el){ if(!el||!el.id||!el.closest||!el.closest("#tcdetail")) return; const k=tcDraftKey(); if(!k) return;
+  if(!state.tcDraft||state.tcDraft.key!==k) state.tcDraft={key:k,vals:{}};
+  state.tcDraft.vals[el.id]=el.type==="checkbox"?el.checked:el.value; const n=document.getElementById("tcDirty"); if(n) n.textContent=TC_DIRTY; }
+function restoreTcDraft(){ const D=state.tcDraft; if(!D) return; if(D.key!==tcDraftKey()){ state.tcDraft=null; return; }
+  if(!document.getElementById("tcdetail")) return;
+  for(const [id,v] of Object.entries(D.vals)){ const el=document.getElementById(id); if(!el||!el.closest("#tcdetail")) continue; if(el.type==="checkbox") el.checked=!!v; else el.value=v; }
+  const n=document.getElementById("tcDirty"); if(n) n.textContent=TC_DIRTY; }
+const TC_DIRTY="まだ保存していない変更があります。「明細を保存」を押してください。";
 function go(){ state.renderLater=false; render(); }
-function softGo(){ if(editingTime()&&Date.now()-(state.lastTap||0)>500){ state.renderLater=true; return; } go(); }   // 裏で届いた更新用。時刻を入れている最中は待つ（ボタンを押した直後は待たない）
+function softGo(){ if((editingTime()&&Date.now()-(state.lastTap||0)>500)||typingTc()){ state.renderLater=true; return; } go(); }   // 裏で届いた更新用。時刻を入れている最中は待つ（ボタンを押した直後は待たない）
 function setMonth(n){ state.month=addMonth(state.month,n); state.selDay=null; state.sheetDay=null; state.lineText=null; go(); }
 function writeCells(mut){ const sh={...Store.shiftOf(state.month)}; sh.cells={...sh.cells}; mut(sh.cells); Store.setShiftLocal(sh); }
 async function busy(fn){ if(state.busy) return; state.busy=true; app.querySelectorAll("button").forEach(b=>b.disabled=true);   // 描き直すと入力中の値が消えるので、ボタンを止めるだけにする
@@ -927,25 +942,26 @@ app.addEventListener("click", async e=>{
     case "punchIn": await busy(async()=>{ const dh=!!$("#tcDhIn")?.checked; await Store.punch({type:"in",douhan:dh}); toast(dh?"出勤を記録しました（同伴）":"出勤を記録しました"); }); break;
     case "punchOut": await busy(async()=>{ await Store.punch({type:"out",brk:Math.max(0,+($("#tcBrk")?.value||0)),drinks:Math.max(0,Math.min(99,Math.floor(+($("#tcDr")?.value||0)))),douhan:!!$("#tcDh")?.checked}); toast("退勤を記録しました。お疲れさまでした"); }); break;
     case "fixOpen": await busy(async()=>{ const hm=$("#openOut")?.value; if(!hm) throw new Error("退勤時刻を入れてください"); await Store.punch({type:"fixOut",month:t.dataset.ym,day:+t.dataset.d,hm}); toast("退勤を登録しました（手入力）"); }); break;
-    case "tcStaff": state.tcStaff = state.tcStaff===t.dataset.id?null:t.dataset.id; state.lineText=null; go(); if(state.tcStaff) $("#tcdetail")?.scrollIntoView({behavior:"smooth",block:"start"}); break;
+    case "tcStaff": state.tcStaff = state.tcStaff===t.dataset.id?null:t.dataset.id; state.tcDraft=null; state.lineText=null; go(); if(state.tcStaff) $("#tcdetail")?.scrollIntoView({behavior:"smooth",block:"start"}); break;
     case "tcSave": case "tcAdd": case "tcDel": await busy(async()=>{
       const sid=state.tcStaff, ym=state.month; if(!sid) return;
       const doc={month:ym,staffId:sid,days:{...((Store.tcOf(ym)[sid]||{}).days||{})}};
       Object.keys(doc.days).forEach(d=>{ const i=$(`#ti${d}`)?.value, o=$(`#to${d}`)?.value, b=$(`#tb${d}`)?.value; if(i===undefined) return; const r={...doc.days[d]}; const date=`${ym}-${pad(+d)}`;
-        if(i) r.in=date+"T"+i; if(o) r.out=(r.out?r.out.slice(0,10):date)+"T"+o; else delete r.out; r.brk=Math.max(0,+b||0); r.drinks=Math.max(0,Math.min(99,Math.floor(+($(`#td${d}`)?.value||0)))); r.douhan=$(`#th${d}`)?.checked?1:0; if(allowOn()){ const a={}; ALLOW_KINDS.forEach(([k])=>{ a[k]=Math.max(0,Math.min(99,Math.floor(+($(`#ta${k}${d}`)?.value||0)))); }); r.allow=a; } doc.days[d]=r; });
+        const was=(r.in?r.in.slice(11,16):"")+"/"+(r.out?r.out.slice(11,16):""); if(i) r.in=date+"T"+i;
+        if(!o) delete r.out; else if(was!==i+"/"+o||!r.out) r.out=(i&&o<i?nextDate(date):date)+"T"+o;   /* 退勤が出勤より早い時刻なら次の日 */ r.brk=Math.max(0,+b||0); r.drinks=Math.max(0,Math.min(99,Math.floor(+($(`#td${d}`)?.value||0)))); r.douhan=$(`#th${d}`)?.checked?1:0; if(allowOn()){ const a={}; ALLOW_KINDS.forEach(([k])=>{ a[k]=Math.max(0,Math.min(99,Math.floor(+($(`#ta${k}${d}`)?.value||0)))); }); r.allow=a; } doc.days[d]=r; });
       if(act==="tcDel") delete doc.days[t.dataset.d];
-      if(act==="tcAdd"){ const d=+$("#tcNewDay").value, i=$("#tcNewIn").value, o=$("#tcNewOut").value, b=+$("#tcNewBrk").value||0; if(!d||!i) throw new Error("日と出勤時刻を入れてください"); const date=`${ym}-${pad(d)}`; doc.days[d]={in:date+"T"+i,...(o?{out:date+"T"+o}:{}),brk:b,manual:true}; }
-      await Store.saveTC(doc); toast(act==="tcDel"?"削除しました":act==="tcAdd"?"追加しました":"保存しました"); }); break;
+      if(act==="tcAdd"){ const d=+$("#tcNewDay").value, i=$("#tcNewIn").value, o=$("#tcNewOut").value, b=+$("#tcNewBrk").value||0; if(!d||!i) throw new Error("日と出勤時刻を入れてください"); const date=`${ym}-${pad(d)}`; doc.days[d]={in:date+"T"+i,...(o?{out:(o<i?nextDate(date):date)+"T"+o}:{}),brk:b,manual:true}; }
+      await Store.saveTC(doc); state.tcDraft=null; toast(act==="tcDel"?"削除しました":act==="tcAdd"?"追加しました":"保存しました"); }); break;
   }
 });
 app.addEventListener("change", e=>{
-  const t=e.target;
+  const t=e.target; keepTcDraft(t);
   if(t.dataset.wt){ const d=+t.dataset.d, W=state.draftWish; if(W.days[d]?.t==="p"&&t.value){ W.days[d][t.dataset.wt]=t.value; state.draftDirty=true; const n=document.getElementById("wDirty"); if(n) n.textContent="未送信の変更があります"; } return; }   // 描き直すと時刻の選択が閉じて画面がカレンダーへ飛ぶので、描き直さない
   const sid=t.dataset.tin||t.dataset.tout;
   if(sid && state.sheetDay){ const s=$(`#tin_${sid}`)?.value, en=$(`#tout_${sid}`)?.value, S=Store.settings; if(!s||!en) return; const d=state.sheetDay;
     writeCells(c=>{ const k=`${d}_${sid}`; c[k] = withTags((s===S.openStart&&en===S.openEnd) ? "ON" : `C:${s}-${en}`, tagsOf(c[k])); }); }
 });
-app.addEventListener("input", e=>{ if(e.target.id==="wMemo"){ state.draftWish.memo=e.target.value; state.draftDirty=true; } });
+app.addEventListener("input", e=>{ keepTcDraft(e.target); if(e.target.id==="wMemo"){ state.draftWish.memo=e.target.value; state.draftDirty=true; } });
 app.addEventListener("submit", async e=>{
   e.preventDefault(); const f=e.target, fd=new FormData(f), S=Store.settings;
   const fid=f.getAttribute("id");   // f.id だと name="id" の欄（スタッフ編集の隠し欄）を拾ってしまい保存されなかった
@@ -999,9 +1015,9 @@ function buildTcText(){
    ============================================================ */
 Store.on(()=>softGo());
 // 時刻の欄の外を押したら、入力を終わりにして、待たせていた描き直しをする（iPhoneはボタンを押しても欄から離れた扱いにならない）
-app.addEventListener("click", e=>{ if(e.target.matches&&e.target.matches("input[type=time]")) return; state.lastTap=Date.now(); if(editingTime()) document.activeElement.blur(); if(state.renderLater&&!e.target.closest("[data-act]")) go(); }, true);
+app.addEventListener("click", e=>{ if(e.target.matches&&e.target.matches("input[type=time]")) return; state.lastTap=Date.now(); if(editingTime()) document.activeElement.blur(); if(state.renderLater&&!e.target.closest("[data-act]")&&!typingTc()) go(); }, true);
 // 時刻を入れている最中は描き直さない（描き直すと入力欄が作り直されて、続きが打てなくなる）。欄から離れたら描き直す
-app.addEventListener("focusout", ()=>{ if(!state.renderLater) return; setTimeout(()=>{ if(!state.renderLater||editingTime()) return; state.renderLater=false; render(); },300); });   // すぐ描き直すと、欄から離れるときに押したボタンが効かなくなるので少し待つ
+app.addEventListener("focusout", ()=>{ if(!state.renderLater) return; setTimeout(()=>{ if(!state.renderLater||editingTime()||typingTc()) return; state.renderLater=false; render(); },300); });   // すぐ描き直すと、欄から離れるときに押したボタンが効かなくなるので少し待つ
 Store.init().then(()=>{ if(Store.isAdmin && (!Store.me || Store.web)) state.role="admin";
   const tab=new URLSearchParams(location.search).get("tab");   // トーク画面のメニューから開いたとき（?tab=tc / shift / wish）
   if(["tc","shift","wish","bottle"].includes(tab)){ state.role="staff"; state.tab=tab; }
