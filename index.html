@@ -230,7 +230,7 @@ const WEB_KEY = "rinoa-admin-key";
 /* ============================================================
    共通
    ============================================================ */
-const SERVER_VERSION="2026-12-08.1";   // Apps Script 側の VERSION と一致していれば再デプロイ済み
+const SERVER_VERSION="2026-12-08.2";   // Apps Script 側の VERSION と一致していれば再デプロイ済み
 const TC_MODES={nearest:"四捨五入（15分未満は切り捨て、15分以上は30分扱い）",floor:"すべて切り捨て",ceil:"すべて切り上げ",favor:"出勤は切り上げ・退勤は切り捨て"};
 const WD = ["日","月","火","水","木","金","土"];
 const pad = n => String(n).padStart(2,"0");
@@ -283,13 +283,14 @@ const tagLabel = tags => [tags?.douhan?"同伴":"",tags?.early?"早上がり":""
 const tagCls = tags => (tags?.douhan?" dh":"")+(tags?.early?" ea":"");
 const minOf = hm => { const [h,m]=hm.split(":").map(Number); return h*60+m; };
 const hmOf = min => { min=((min%1440)+1440)%1440; return `${pad(Math.floor(min/60))}:${pad(min%60)}`; };
-function roundPunch(hm,kind){
+function roundPunchM(hm,kind){   // 丸めた時刻を「分」で返す（23:57 → 1440。0:00 に巻き戻さない）
   const S=Store.settings, u=+S.tcUnit||30, mode=S.tcMode||"nearest", m=minOf(hm); let r;
   if(mode==="floor") r=Math.floor(m/u)*u; else if(mode==="ceil") r=Math.ceil(m/u)*u;
   else if(mode==="favor") r= kind==="in"?Math.ceil(m/u)*u:Math.floor(m/u)*u;
   else r=Math.round(m/u)*u;
-  return hmOf(r);
+  return r;
 }
+function roundPunch(hm,kind){ return hmOf(roundPunchM(hm,kind)); }
 // 手当のボタン（2026-12〜）。サーバーが対応していれば settings.allow が入ってくる
 const ALLOW_KINDS=[["bottle","ボトル手当"],["champ","シャンパン・ワイン手当"],["douhan","同伴手当"],["golf","ゴルフ同伴手当"]];
 const allowOn = () => !!(Store.settings.allow && typeof Store.settings.allow==="object");
@@ -304,9 +305,11 @@ function calcRec(rec){
   if(!rec.out) return {inR,open:true,mins:0};
   const outR=roundPunch(rec.out.slice(11,16),"out");
   const dayDiff=Math.round((new Date(rec.out.slice(0,10)+"T00:00")-new Date(rec.in.slice(0,10)+"T00:00"))/86400000);
-  let mins=minOf(outR)-minOf(inR)+dayDiff*1440;
-  if(rec.out.slice(11,16)<rec.in.slice(11,16)&&dayDiff===0) mins+=1440;
-  mins-=(+rec.brk||0);
+  // サーバー（Code.gs の recMins_）と同じ数え方。丸めた時刻は分のまま引く
+  // （23:57 の退勤は 24:00 に丸まる。これを 0:00 に戻して引くと 0時間になっていた）
+  const a=roundPunchM(rec.in.slice(11,16),"in"); let b=roundPunchM(rec.out.slice(11,16),"out")+dayDiff*1440;
+  if(rec.out.slice(11,16)<rec.in.slice(11,16)&&dayDiff===0) b+=1440;
+  const mins=Math.max(a,b)-a-(+rec.brk||0);
   return {inR,outR,mins:Math.max(0,mins),open:false};
 }
 function dayCounts(ym){
