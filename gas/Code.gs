@@ -14,7 +14,7 @@
  *   4. デプロイ → 新しいデプロイ → ウェブアプリ（実行ユーザー: 自分 / アクセス: 全員）
  */
 
-const VERSION = "2026-12-08.3";   // 画面側（index.html の SERVER_VERSION）と合わせる。再デプロイの確認用
+const VERSION = "2026-12-08.4";   // 画面側（index.html の SERVER_VERSION）と合わせる。再デプロイの確認用
 const TZ = "Asia/Tokyo";
 const PROP = PropertiesService.getScriptProperties();
 
@@ -40,9 +40,26 @@ const DEFAULT_SETTINGS = {
 };
 // 手当の種類（打刻の記録 days[d].allow = { bottle: 回数, ... }）。同伴手当とゴルフ同伴手当は「時給の分」、ボトル手当とシャンパン・ワイン手当は「歩合・バックの分」に入る
 const ALLOW_KINDS = [["bottle", "ボトル手当"], ["champ", "シャンパン・ワイン手当"], ["douhan", "同伴手当"], ["golf", "ゴルフ同伴手当"]];
+// 金額がその都度ちがう手当（2026-12-08 やっさん：ボトルもシャンパン・ワインも1本ごとに金額がバラバラ）。
+// 本数は allow.bottle、その日の手当の金額の合計は allow.bottleYen に入れる（champ も同じ）。金額がない記録は、設定の「1本あたり」×本数で計算する
+const ALLOW_YEN = ["bottle", "champ"];
 function allowAmounts_(S) { const o = {}; ALLOW_KINDS.forEach(([k]) => { o[k] = Math.max(0, Math.round(+((S.allow || {})[k]) || 0)); }); return o; }
-function cleanAllow_(a) { const o = {}; ALLOW_KINDS.forEach(([k]) => { const n = Math.min(99, Math.max(0, Math.floor(+(a && a[k]) || 0))); if (n) o[k] = n; }); return Object.keys(o).length ? o : null; }
-function allowText_(r) { const a = r && r.allow; return a ? ALLOW_KINDS.filter(([k]) => +a[k] > 0).map(([k, l]) => l + (a[k] > 1 ? a[k] + "回" : "")).join("・") : ""; }
+function cleanAllow_(a) {
+  const o = {};
+  ALLOW_KINDS.forEach(([k]) => {
+    let n = Math.min(99, Math.max(0, Math.floor(+(a && a[k]) || 0)));
+    if (ALLOW_YEN.includes(k)) { const y = Math.min(10000000, Math.max(0, Math.round(+(a && a[k + "Yen"]) || 0))); if (y && !n) n = 1; if (y) o[k + "Yen"] = y; }   // 金額だけ入っていたら1本とみなす
+    if (n) o[k] = n;
+  });
+  return Object.keys(o).length ? o : null;
+}
+function yenText_(n) { return String(Math.round(+n || 0)).replace(/\B(?=(\d{3})+(?!\d))/g, ",") + "円"; }
+function allowText_(r) {
+  const a = r && r.allow;
+  return a ? ALLOW_KINDS.filter(([k]) => +a[k] > 0).map(([k, l]) => ALLOW_YEN.includes(k)
+    ? l + (+a[k + "Yen"] > 0 ? yenText_(a[k + "Yen"]) + "（" + a[k] + "本分）" : a[k] + "本")
+    : l + (a[k] > 1 ? a[k] + "回" : "")).join("・") : "";
+}
 const DAY_START_HOUR = 6;   // 朝6時までは前の日の営業として扱う
 
 const SHEETS = {
@@ -458,11 +475,17 @@ function computePay_(month) {
     const doc = tcs.find(r => r.staffId === s.id) || { days: {} };
     const kd = kstyleDays_(ks, s.id), kdr = kstyleDrinks_(ks, s.id);
     let days = 0, mins = 0, night = 0, planMins = 0, drinks = 0, douhan = 0;
-    const allow = { bottle: 0, champ: 0, douhan: 0, golf: 0 };   // 手当の回数（ボタンで記録）
+    const allow = { bottle: 0, champ: 0, douhan: 0, golf: 0 };   // 手当の回数・本数（ボタンで記録）
+    const allowYen = { bottle: 0, champ: 0 }; let allowNoYen = 0;   // ボトル・シャンパン/ワインの手当の金額の合計／金額が入っていない本数
     for (let d = 1; d <= n; d++) {
       const rec = (doc.days || {})[d];
       let w = recMins_(rec, S), plan = false;
-      if (rec && rec.allow) ALLOW_KINDS.forEach(([k]) => { allow[k] += Math.floor(+rec.allow[k] || 0); });
+      if (rec && rec.allow) ALLOW_KINDS.forEach(([k]) => {
+        const cnt = Math.floor(+rec.allow[k] || 0); allow[k] += cnt;
+        if (!ALLOW_YEN.includes(k) || !cnt) return;
+        const yv = Math.round(+rec.allow[k + "Yen"] || 0);
+        if (yv > 0) allowYen[k] += yv; else { allowYen[k] += AMT[k] * cnt; if (!AMT[k]) allowNoYen += cnt; }   // 金額がない記録は 設定の1本あたり×本数
+      });
       if (rec && rec.in) { drinks += +rec.drinks || 0; douhan += +rec.douhan ? 1 : 0; }
       else drinks += +kdr[d] || 0;
       if (!w && kd[d]) w = { total: Math.round(kd[d] * 60), night: 0 };   // 打刻がない日は K-style（R8）の時間
@@ -480,8 +503,8 @@ function computePay_(month) {
     // 同伴：同伴手当の金額が入っていれば 金額×回数（ボタンの回数か、同伴の印の日数の多い方）。入っていなければ今までどおり 時給×douhanHours×回数（月給の人は無し）
     const douhanN = Math.max(allow.douhan, douhan);
     const douhanPay = AMT.douhan > 0 ? AMT.douhan * douhanN : (monthly ? 0 : Math.round(wage * douhanH * douhan));
-    // 手当（1回いくら）。月給の人にも付く（旧表でもママにゴルフ・ボトル手当の行があった）
-    const allowPay = { bottle: AMT.bottle * allow.bottle, champ: AMT.champ * allow.champ, douhan: douhanPay, golf: AMT.golf * allow.golf };
+    // 手当。ボトル・シャンパン/ワインはその都度入れた金額の合計、同伴・ゴルフ同伴は1回いくら。月給の人にも付く（旧表でもママにゴルフ・ボトル手当の行があった）
+    const allowPay = { bottle: allowYen.bottle, champ: allowYen.champ, douhan: douhanPay, golf: AMT.golf * allow.golf };
     const wagePay = (monthly ? monthly : Math.round(wage * mins / 60 + wage * prem * night / 60)) + douhanPay + allowPay.golf;
     const drinkPay = monthly ? 0 : drinks * drinkBack;   // 月給の人は月給だけ（ドリンクバック・歩合はつけない）
     const salesNet = Math.round(salesTotal / (1 + tax));
@@ -489,9 +512,9 @@ function computePay_(month) {
     const allowTotal = allowPay.bottle + allowPay.champ + allowPay.douhan + allowPay.golf;
     return { staffId: s.id, name: s.name, days, hours: Math.round(mins / 6) / 10, nightHours: Math.round(night / 6) / 10, planHours: Math.round(planMins / 6) / 10, missDays,
       wage, monthly, rate, wagePay, douhan: douhanN, douhanPay, drinks, drinkPay, salesTotal, salesNet, bottles: mine.reduce((t, b) => t + b.qty, 0), commission,
-      allow, allowPay, allowTotal, bottlePay: allowPay.bottle, champPay: allowPay.champ, golfPay: allowPay.golf,
+      allow, allowPay, allowTotal, allowNoYen, bottlePay: allowPay.bottle, champPay: allowPay.champ, golfPay: allowPay.golf,
       total: wagePay + drinkPay + commission + allowPay.bottle + allowPay.champ };
-  }).filter(r => r.days || r.salesTotal || r.drinks || r.allowTotal || r.missDays.length);
+  }).filter(r => r.days || r.salesTotal || r.drinks || r.allowTotal || r.allowNoYen || r.missDays.length);
   const sum = k => rows.reduce((t, r) => t + r[k], 0);
   const allowNote = ALLOW_KINDS.filter(([k]) => AMT[k] > 0).map(([k, l]) => l + AMT[k] + "円").join("・");
   return { month, staff: rows, fixed: sum("wagePay"), variable: sum("commission") + sum("drinkPay") + sum("bottlePay") + sum("champPay"), commission: sum("commission"), drinkPay: sum("drinkPay"), drinks: sum("drinks"), douhan: sum("douhan"), douhanPay: sum("douhanPay"),
@@ -499,6 +522,7 @@ function computePay_(month) {
     drinkBack, douhanHours: douhanH, total: sum("total"), hours: Math.round(sum("hours") * 10) / 10, salesTotal: sum("salesTotal"),
     salesNet: sum("salesNet"), saleTax: tax, noWage: rows.filter(r => r.hours && !r.wage && !r.monthly).map(r => r.name), nightPremium: prem,
     missing: rows.filter(r => r.missDays.length).map(r => ({ staffId: r.staffId, name: r.name, days: r.missDays })),
+    allowNoYen: month >= (S.allowFrom || DEFAULT_SETTINGS.allowFrom) ? rows.filter(r => r.allowNoYen).map(r => ({ staffId: r.staffId, name: r.name, n: r.allowNoYen })) : [],   // 金額が入っていないボトル・シャンパン/ワイン手当
     basis: "シフト表からの見込み（過ぎた日は打刻だけ・打刻がない日は数えない。今日からあとの日は公開済みシフトの予定。同伴は" + (AMT.douhan > 0 ? "1回" + AMT.douhan + "円" : "時給" + douhanH + "時間分") + "・ドリンクは1杯" + drinkBack + "円" + (allowNote ? "・手当：" + allowNote : "") + "）。freeeの給与とは別" };
 }
 // 経営ボード（rinoa-order）が読むシート。fixed＝時給の分（同伴を含む・固定費）、variable＝歩合とドリンクバックの分（変動費）
