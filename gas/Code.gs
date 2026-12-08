@@ -14,7 +14,7 @@
  *   4. デプロイ → 新しいデプロイ → ウェブアプリ（実行ユーザー: 自分 / アクセス: 全員）
  */
 
-const VERSION = "2026-12-08.2";   // 画面側（index.html の SERVER_VERSION）と合わせる。再デプロイの確認用
+const VERSION = "2026-12-08.3";   // 画面側（index.html の SERVER_VERSION）と合わせる。再デプロイの確認用
 const TZ = "Asia/Tokyo";
 const PROP = PropertiesService.getScriptProperties();
 
@@ -47,7 +47,7 @@ const DAY_START_HOUR = 6;   // 朝6時までは前の日の営業として扱う
 
 const SHEETS = {
   settings:  ["key", "value"],
-  staff:     ["id", "name", "short", "emp", "order", "active", "userId", "note", "createdAt", "pin", "wage", "rate", "drinkOn", "autoOk", "monthly", "needOk"],   // monthly＝月給（固定。入っている人は時給で計算しない）   // autoOk＝公開後に足した日も承認なしでシフトに載る人
+  staff:     ["id", "name", "short", "emp", "order", "active", "userId", "note", "createdAt", "pin", "wage", "rate", "drinkOn", "autoOk", "monthly", "needOk", "planPay"],   // planPay＝打刻しない人（過ぎた日も公開済みシフトの予定で時間を数える）   // monthly＝月給（固定。入っている人は時給で計算しない）   // autoOk＝公開後に足した日も承認なしでシフトに載る人
   shifts:    ["month", "status", "publishedAt", "cells"],
   wishes:    ["month", "staffId", "days", "memo", "updatedAt"],
   timecards: ["month", "staffId", "days", "edits"],   // edits＝修正履歴（2026-11-09 追加）
@@ -248,6 +248,7 @@ function handle_(action, data, auth) {
       if (s.drinkOn !== undefined) row.drinkOn = !!s.drinkOn;
       if (s.autoOk !== undefined) row.autoOk = !!s.autoOk;
       if (s.needOk !== undefined) row.needOk = !!s.needOk;
+      if (s.planPay !== undefined) row.planPay = !!s.planPay;
       if (s.monthly !== undefined) { const mo = Math.round(+s.monthly || 0); if (mo < 0 || mo > 10000000) throw new Error("bad_wage"); row.monthly = mo || ""; }
       upsert_("staff", ["id"], row);
       log_(auth, "upsertStaff", row.name);
@@ -435,6 +436,7 @@ function cellMins_(val, S) {
 const TIMECARD_FROM = "2026-11";
 function payTimecards_(month) { return month < TIMECARD_FROM ? [] : readAll_("timecards").filter(r => r.month === month); }
 function computePay_(month) {
+  migratePlanPay_();   // 時間で動く処理（毎朝・1時間ごと）が先に走っても、佳代さんの数え方が変わらないように
   const S = getSettings_();
   const prem = +S.nightExtra || 0;
   const tax = +S.saleTax || 0;
@@ -448,7 +450,11 @@ function computePay_(month) {
   const bottles = bottlesOf_(month);
   const ks = kstyleOf_(month);
   const y = +month.slice(0, 4), m = +month.slice(5, 7), n = new Date(y, m, 0).getDate();
+  // 過ぎた日は打刻だけで数える（2026-12-08）。シフトに入っていても打刻がそろっていない日は時間に入れず、missDays で知らせる。
+  // 今日からあとの日だけ、公開済みシフトの予定で見込む。「打刻しない人」（planPay）は今までどおり予定で数える
+  const today = bizDate_(), strict = month >= TIMECARD_FROM;
   const rows = staff.map(s => {
+    const planOk = isTrue_(s.planPay), missDays = [];
     const doc = tcs.find(r => r.staffId === s.id) || { days: {} };
     const kd = kstyleDays_(ks, s.id), kdr = kstyleDrinks_(ks, s.id);
     let days = 0, mins = 0, night = 0, planMins = 0, drinks = 0, douhan = 0;
@@ -460,7 +466,11 @@ function computePay_(month) {
       if (rec && rec.in) { drinks += +rec.drinks || 0; douhan += +rec.douhan ? 1 : 0; }
       else drinks += +kdr[d] || 0;
       if (!w && kd[d]) w = { total: Math.round(kd[d] * 60), night: 0 };   // 打刻がない日は K-style（R8）の時間
-      if (!w) { w = cellMins_(cells[d + "_" + s.id], S); plan = !!w; }
+      if (!w) {
+        const c = cellMins_(cells[d + "_" + s.id], S);
+        if (c && c.total && strict && !planOk && month + "-" + ("0" + d).slice(-2) < today) missDays.push(d);   // 過ぎた日：数えない
+        else { w = c; plan = !!w; }
+      }
       if (!w || !w.total) continue;
       days++; mins += w.total; night += w.night; if (plan) planMins += w.total;
     }
@@ -477,18 +487,19 @@ function computePay_(month) {
     const salesNet = Math.round(salesTotal / (1 + tax));
     const commission = monthly ? 0 : Math.round(salesNet * rate);
     const allowTotal = allowPay.bottle + allowPay.champ + allowPay.douhan + allowPay.golf;
-    return { staffId: s.id, name: s.name, days, hours: Math.round(mins / 6) / 10, nightHours: Math.round(night / 6) / 10, planHours: Math.round(planMins / 6) / 10,
+    return { staffId: s.id, name: s.name, days, hours: Math.round(mins / 6) / 10, nightHours: Math.round(night / 6) / 10, planHours: Math.round(planMins / 6) / 10, missDays,
       wage, monthly, rate, wagePay, douhan: douhanN, douhanPay, drinks, drinkPay, salesTotal, salesNet, bottles: mine.reduce((t, b) => t + b.qty, 0), commission,
       allow, allowPay, allowTotal, bottlePay: allowPay.bottle, champPay: allowPay.champ, golfPay: allowPay.golf,
       total: wagePay + drinkPay + commission + allowPay.bottle + allowPay.champ };
-  }).filter(r => r.days || r.salesTotal || r.drinks || r.allowTotal);
+  }).filter(r => r.days || r.salesTotal || r.drinks || r.allowTotal || r.missDays.length);
   const sum = k => rows.reduce((t, r) => t + r[k], 0);
   const allowNote = ALLOW_KINDS.filter(([k]) => AMT[k] > 0).map(([k, l]) => l + AMT[k] + "円").join("・");
   return { month, staff: rows, fixed: sum("wagePay"), variable: sum("commission") + sum("drinkPay") + sum("bottlePay") + sum("champPay"), commission: sum("commission"), drinkPay: sum("drinkPay"), drinks: sum("drinks"), douhan: sum("douhan"), douhanPay: sum("douhanPay"),
     bottlePay: sum("bottlePay"), champPay: sum("champPay"), golfPay: sum("golfPay"), allowTotal: sum("allowTotal"), allowAmounts: AMT, allowFrom: S.allowFrom || DEFAULT_SETTINGS.allowFrom,
     drinkBack, douhanHours: douhanH, total: sum("total"), hours: Math.round(sum("hours") * 10) / 10, salesTotal: sum("salesTotal"),
     salesNet: sum("salesNet"), saleTax: tax, noWage: rows.filter(r => r.hours && !r.wage && !r.monthly).map(r => r.name), nightPremium: prem,
-    basis: "シフト表からの見込み（打刻があれば打刻、なければK-style（R8）の時間、なければ公開済みシフトの予定。同伴は" + (AMT.douhan > 0 ? "1回" + AMT.douhan + "円" : "時給" + douhanH + "時間分") + "・ドリンクは1杯" + drinkBack + "円" + (allowNote ? "・手当：" + allowNote : "") + "）。freeeの給与とは別" };
+    missing: rows.filter(r => r.missDays.length).map(r => ({ staffId: r.staffId, name: r.name, days: r.missDays })),
+    basis: "シフト表からの見込み（過ぎた日は打刻だけ・打刻がない日は数えない。今日からあとの日は公開済みシフトの予定。同伴は" + (AMT.douhan > 0 ? "1回" + AMT.douhan + "円" : "時給" + douhanH + "時間分") + "・ドリンクは1杯" + drinkBack + "円" + (allowNote ? "・手当：" + allowNote : "") + "）。freeeの給与とは別" };
 }
 // 経営ボード（rinoa-order）が読むシート。fixed＝時給の分（同伴を含む・固定費）、variable＝歩合とドリンクバックの分（変動費）
 function savePayroll_(month) {
@@ -527,6 +538,7 @@ function hoursClock_(stamp, baseYmd) {
   return String(stamp).slice(0, 10) > baseYmd ? "翌" + t : t;
 }
 // スタッフ1人・1日ぶん：{ h:時間, plan:予定か, open:退勤未, rec }
+function hoursMiss_(s, ymd) { return ymd.slice(0, 7) >= TIMECARD_FROM && !isTrue_(s.planPay) && ymd < bizDate_(); }   // 過ぎた日で、打刻がそろっていない（お給料に入れない）
 function hoursDay_(doc, cells, s, ymd, S, kd) {
   const d = +ymd.slice(8), rec = ((doc && doc.days) || {})[d];
   if (rec && rec.in && !rec.out) return { open: true, rec };
@@ -534,7 +546,7 @@ function hoursDay_(doc, cells, s, ymd, S, kd) {
   if (w) return { h: w.total / 60, rec };
   if (kd && kd[d]) return { h: kd[d], ks: true };
   const p = cellMins_(cells[d + "_" + s.id], S);
-  if (p && p.total) return { h: p.total / 60, plan: true };
+  if (p && p.total) return { h: p.total / 60, plan: true, miss: hoursMiss_(s, ymd) };
   return null;
 }
 function hoursStaff_(month, tcs) {
@@ -555,7 +567,7 @@ function writeHoursMonth_(ss, month) {
   const vals = [], colors = [], notes = [];
   const blank = () => new Array(W).fill("");
   const r1 = blank(); r1[0] = "リノア 勤務時間表　" + y + "年" + m + "月"; r1[n + 1] = "更新：" + fmt_(new Date(), "M/d H:mm");
-  const r2 = blank();   r2[0] = "黒い数字＝打刻した時間（" + (+S.tcUnit || 30) + "分刻み・休憩を引く）／灰色＝打刻がない日のシフトの予定／「出勤中」＝まだ退勤していない／青い数字＝旧表 K-style（R8）から写した時間（同伴・イベントの分もこみ）。数字のマスに印（右上の三角）があれば、出勤・退勤の時刻とドリンクの杯数が見られます。同伴は時給1時間分、ドリンクは1杯" + pay.drinkBack + "円";
+  const r2 = blank();   r2[0] = "黒い数字＝打刻した時間（" + (+S.tcUnit || 30) + "分刻み・休憩を引く）／灰色＝これからの日のシフトの予定／赤い「打刻なし」＝過ぎた日でシフトに入っていたのに打刻がない（お給料に入れていません）／「出勤中」＝まだ退勤していない／青い数字＝旧表 K-style（R8）から写した時間（同伴・イベントの分もこみ）。数字のマスに印（右上の三角）があれば、出勤・退勤の時刻とドリンクの杯数が見られます。同伴は時給1時間分、ドリンクは1杯" + pay.drinkBack + "円";
   const r3 = ["日付"], r4 = ["曜日"];
   for (let d = 1; d <= n; d++) { r3.push(m + "/" + d); r4.push(HOURS_WD[new Date(y, m - 1, d).getDay()]); }
   r3.push("打刻・K-styleの時間", "予定も入れた時間", "出勤日数", "同伴（回）", "ドリンク（杯）", "時給", "時給の分（同伴こみ）", "ドリンクバック", "歩合", "お給料の見込み"); r4.push("", "", "", "", "", "", "", "", "", "");
@@ -571,6 +583,7 @@ function writeHoursMonth_(ss, month) {
       const ymd = month + "-" + ("0" + d).slice(-2), x = hoursDay_(s.ksLabel ? null : doc, s.ksLabel ? {} : cells, s, ymd, S, kd);
       if (!x) { row.push(""); col.push("#000000"); nt.push(""); continue; }
       if (x.open) { row.push("出勤中"); col.push("#c0392b"); nt.push("出勤 " + hoursClock_(x.rec.in, ymd) + "（退勤がまだ）"); continue; }
+      if (x.miss) { row.push("打刻なし"); col.push("#c0392b"); nt.push("シフトでは " + Math.round(x.h * 10) / 10 + " 時間の予定でしたが、打刻がありません。お給料には入れていません。\n働いた日なら、管理画面の 勤怠 → 明細・修正 で時刻を追加してください。"); continue; }
       row.push(Math.round(x.h * 100) / 100); col.push(x.plan ? "#a0a0a0" : x.ks ? "#2a6fdb" : "#000000");
       nt.push(x.plan ? "打刻なし（シフトの予定）" : x.ks ? "K-style（R8）から写した時間" + (kdr[d] ? "\nドリンク" + kdr[d] + "杯" : "") : "出勤 " + hoursClock_(x.rec.in, ymd) + " → 退勤 " + hoursClock_(x.rec.out, ymd) + (+x.rec.brk ? "（休憩" + x.rec.brk + "分）" : "") + (extraText_(x.rec) ? "\n" + extraText_(x.rec) : "") + (x.rec.edited ? "\n経営者が修正" : ""));
       if (!x.plan) { real += x.h; dayTot[d] += x.h; }
@@ -1094,7 +1107,7 @@ function publicSettings_(s) { const o = Object.assign({}, s); delete o.pin; retu
 function publicStaff_(s, full) {
   const o = { id: s.id, name: s.name, short: s.short || "", emp: s.emp || "", order: +s.order || 99, active: s.active !== false && s.active !== "FALSE", linked: !!s.userId, hasPin: !!s.pin };
   o.hasRate = (+s.rate || 0) > 0;
-  if (full) { o.note = s.note || ""; o.userId = s.userId || ""; o.wage = +s.wage || 0; o.rate = +s.rate || 0; o.drinkOn = isTrue_(s.drinkOn); o.autoOk = isTrue_(s.autoOk); o.monthly = +s.monthly || 0; }
+  if (full) { o.note = s.note || ""; o.userId = s.userId || ""; o.wage = +s.wage || 0; o.rate = +s.rate || 0; o.drinkOn = isTrue_(s.drinkOn); o.autoOk = isTrue_(s.autoOk); o.monthly = +s.monthly || 0; o.planPay = isTrue_(s.planPay); }
   o.needOk = isTrue_(s.needOk);   // 承認が必要な人か（全員に返す：承認待ちの表示に使う）   // drinkOn＝ドリンクバックを見せる人（経営者が設定）
   return o;
 }
@@ -1224,6 +1237,7 @@ function getSheet_(name) {
 }
 // 1回だけ：ママ（まみっ）に「承認なしで載る」と月給15万円を入れる（2026-11-12 やっさん。あとから管理画面で外せる）
 function migrateOnce_() {
+  migratePlanPay_();
   if (PROP.getProperty("migr_mama_2611")) return;
   try {
     const s = readAll_("staff").find(x => x.id === "s_mvp7mgta");
@@ -1234,6 +1248,15 @@ function migrateOnce_() {
     }
     PROP.setProperty("migr_mama_2611", nowStr_());
   } catch (e) { console.log("migrateOnce_ " + e); }
+}
+// 1回だけ：打刻をしていない人（佳代さん）は、今までどおりシフトの予定で時間を数える（2026-12-08。あとから「スタッフ」で外せる）
+function migratePlanPay_() {
+  if (PROP.getProperty("migr_planpay_2612")) return;
+  try {
+    const s = readAll_("staff").find(x => x.id === "s_mvollag7");
+    if (s && (s.planPay === "" || s.planPay === undefined)) { s.planPay = true; upsert_("staff", ["id"], s); }
+    PROP.setProperty("migr_planpay_2612", nowStr_());
+  } catch (e) { console.log("migratePlanPay_ " + e); }
 }
 function readAll_(name) {
   const sh = getSheet_(name);
